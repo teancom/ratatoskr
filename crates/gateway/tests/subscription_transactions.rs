@@ -134,11 +134,30 @@ struct Harness {
 }
 impl Harness {
     async fn new() -> Self {
+        Self::with_timeout(mcp_client::DEFAULT_CALL_TIMEOUT).await
+    }
+
+    async fn with_timeout(call_timeout: Duration) -> Self {
         let state = Arc::new(State::default());
         let bus = Arc::new(UpstreamEventBus::new());
         let broker: SharedSamplingBroker = Arc::new(SamplingBroker::new());
-        let (handle, task) =
-            common::spawn_fake_upstream("fault", "fault", Fake(state.clone()), &bus, &broker).await;
+        let (handle, task) = common::spawn_fake_upstream_with_timeout(
+            mcp_client::UpstreamConfig::new(
+                "fault",
+                "fault",
+                mcp_client::UpstreamKind::Stdio {
+                    command: "unused".into(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+            ),
+            Fake(state.clone()),
+            &bus,
+            &broker,
+            64 * 1024,
+            call_timeout,
+        )
+        .await;
         let manager = Arc::new(UpstreamManager::new());
         manager.register(handle).await;
         let (other, other_task) = common::spawn_fake_upstream(
@@ -228,6 +247,109 @@ fn unsubscribe_rejected(result: Result<(), UnsubscribeError>) {
             );
         }
         other => panic!("expected upstream rejection, got {other:?}"),
+    }
+}
+
+const RPC_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn assert_rpc_timeout(source: rmcp::ServiceError) {
+    match source {
+        rmcp::ServiceError::Timeout { timeout } => assert_eq!(timeout, RPC_TIMEOUT),
+        other => panic!("expected configured RPC timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn subscribe_timeout_releases_transaction_for_retry_and_session_cleanup() {
+    // Property: an unanswered connected RPC rolls back local ownership and releases both guards.
+    for k in 0..KEYS.len() {
+        let h = Harness::with_timeout(RPC_TIMEOUT).await;
+        h.state.pause.store(true, Ordering::SeqCst);
+        let service = h.service.clone();
+        let request = tokio::spawn(async move { service.subscribe("s", &uri(k)).await });
+        h.state.wait_entered().await;
+        match bounded(request)
+            .await
+            .expect("subscribe task")
+            .expect_err("timeout")
+        {
+            SubscribeError::UpstreamCall { upstream, source } => {
+                assert_eq!(upstream, "fault");
+                assert_rpc_timeout(source);
+            }
+            other => panic!("expected upstream timeout, got {other:?}"),
+        }
+        h.assert_members(k, &[]);
+        bounded(h.service.drop_session("s")).await;
+        // Local rollback cannot establish whether a remote server accepted the timed-out RPC.
+        h.state.resume();
+        bounded(h.service.subscribe("s", &uri(k)))
+            .await
+            .expect("retry");
+        h.assert_members(k, &["s"]);
+        h.state.assert_actions(k, &[(true, false), (true, false)]);
+        bounded(h.service.drop_session("s")).await;
+        h.assert_members(k, &[]);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn unsubscribe_timeout_releases_transaction_for_retry_and_session_cleanup() {
+    // Property: timeout restores local ownership, admits a retry, and cannot wedge session close.
+    for k in 0..KEYS.len() {
+        let h = Harness::with_timeout(RPC_TIMEOUT).await;
+        h.service.subscribe("s", &uri(k)).await.expect("subscribe");
+        h.state.wait_entered().await;
+        h.state.pause.store(true, Ordering::SeqCst);
+        let service = h.service.clone();
+        let request = tokio::spawn(async move { service.unsubscribe("s", &uri(k)).await });
+        h.state.wait_entered().await;
+        match bounded(request)
+            .await
+            .expect("unsubscribe task")
+            .expect_err("timeout")
+        {
+            UnsubscribeError::UpstreamCall { upstream, source } => {
+                assert_eq!(upstream, "fault");
+                assert_rpc_timeout(source);
+            }
+            other => panic!("expected upstream timeout, got {other:?}"),
+        }
+        h.assert_members(k, &["s"]);
+        // The retry itself is also unanswered, proving guard release without resuming the server.
+        match bounded(h.service.unsubscribe("s", &uri(k)))
+            .await
+            .expect_err("retry timeout")
+        {
+            UnsubscribeError::UpstreamCall { upstream, source } => {
+                assert_eq!(upstream, "fault");
+                assert_rpc_timeout(source);
+            }
+            other => panic!("expected upstream timeout, got {other:?}"),
+        }
+        h.state.wait_entered().await;
+        h.assert_members(k, &["s"]);
+        bounded(h.service.drop_session("s")).await;
+        h.state.wait_entered().await;
+        h.assert_members(k, &[]);
+        h.state.assert_actions(
+            k,
+            &[
+                (true, false),
+                (false, false),
+                (false, false),
+                (false, false),
+            ],
+        );
+        // No remote-state assertion: the server may accept a request even after local timeout.
+        h.state.resume();
+        h.state.release.add_permits(2);
+        bounded(h.service.subscribe("fresh", &uri(k)))
+            .await
+            .expect("fresh owner");
+        h.assert_members(k, &["fresh"]);
+        h.shutdown().await;
     }
 }
 
