@@ -130,6 +130,7 @@ struct Harness {
     registry: Arc<SubscriptionRegistry>,
     state: Arc<State>,
     task: tokio::task::JoinHandle<()>,
+    other_task: tokio::task::JoinHandle<()>,
 }
 impl Harness {
     async fn new() -> Self {
@@ -140,12 +141,22 @@ impl Harness {
             common::spawn_fake_upstream("fault", "fault", Fake(state.clone()), &bus, &broker).await;
         let manager = Arc::new(UpstreamManager::new());
         manager.register(handle).await;
+        let (other, other_task) = common::spawn_fake_upstream(
+            "other",
+            "other",
+            Fake(Arc::new(State::default())),
+            &bus,
+            &broker,
+        )
+        .await;
+        manager.register(other).await;
         let registry = Arc::new(SubscriptionRegistry::new());
         Self {
             service: SubscriptionService::new(registry.clone(), manager),
             registry,
             state,
             task,
+            other_task,
         }
     }
 
@@ -167,6 +178,9 @@ impl Harness {
     async fn shutdown(self) {
         drop(self.service);
         bounded(self.task).await.expect("fake task succeeds");
+        bounded(self.other_task)
+            .await
+            .expect("other fake task succeeds");
     }
 }
 
@@ -214,6 +228,227 @@ fn unsubscribe_rejected(result: Result<(), UnsubscribeError>) {
             );
         }
         other => panic!("expected upstream rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn paused_rpc_allows_unrelated_keys_including_same_session() {
+    // Property: neither the service nor a session serializes unrelated keys over RPC latency.
+    let h = Harness::new().await;
+    h.state.pause.store(true, Ordering::SeqCst);
+    let service = h.service.clone();
+    let slow = tokio::spawn(async move { service.subscribe("same", &uri(0)).await });
+    h.state.wait_entered().await;
+    // Only the already-entered call remains paused.
+    h.state.pause.store(false, Ordering::SeqCst);
+    bounded(h.service.subscribe("same", &uri(1)))
+        .await
+        .expect("same-session unrelated template progresses before release");
+    bounded(
+        h.service
+            .subscribe("other", &resource_uri::encode("fault", "res://other")),
+    )
+    .await
+    .expect("other-session unrelated key progresses before release");
+    bounded(
+        h.service
+            .subscribe("same", &resource_uri::encode("other", KEYS[0])),
+    )
+    .await
+    .expect("other upstream progresses before release");
+    bounded(h.service.drop_session("other")).await;
+    h.state.resume();
+    bounded(slow)
+        .await
+        .expect("slow task")
+        .expect("slow subscribe");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_waits_for_own_first_subscribe_but_not_unrelated_close() {
+    // Property: close snapshots after its in-flight subscribe, without blocking other sessions.
+    for k in 0..KEYS.len() {
+        let h = Harness::new().await;
+        h.state.pause.store(true, Ordering::SeqCst);
+        let service = h.service.clone();
+        let slow = tokio::spawn(async move { service.subscribe("closing", &uri(k)).await });
+        h.state.wait_entered().await;
+        let mut close = Box::pin(h.service.drop_session("closing"));
+        assert_pending(close.as_mut()).await;
+        bounded(h.service.drop_session("unrelated")).await;
+        h.state.resume();
+        bounded(slow)
+            .await
+            .expect("subscribe task")
+            .expect("subscribe");
+        bounded(close).await;
+        h.assert_members(k, &[]);
+        h.state.assert_active(k, false);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn readers_queued_behind_close_are_rejected_without_retaining_tombstones() {
+    // Property: queued calls cannot resurrect a closed generation; expired IDs remain reusable.
+    let h = Harness::new().await;
+    h.service.subscribe("s", &uri(0)).await.expect("subscribe");
+    h.state.wait_entered().await;
+    h.state.pause.store(true, Ordering::SeqCst);
+    let service = h.service.clone();
+    let close = tokio::spawn(async move { service.drop_session("s").await });
+    h.state.wait_entered().await;
+    let name = uri(1);
+    let mut queued = Box::pin(h.service.subscribe("s", &name));
+    assert_pending(queued.as_mut()).await;
+    let mut queued_remove = Box::pin(h.service.unsubscribe("s", &name));
+    assert_pending(queued_remove.as_mut()).await;
+    h.state.resume();
+    bounded(close).await.expect("close task");
+    match bounded(queued).await.expect_err("closed generation") {
+        SubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "s"),
+        other => panic!("expected closed session, got {other:?}"),
+    }
+    match bounded(queued_remove).await.expect_err("closed generation") {
+        UnsubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "s"),
+        other => panic!("expected closed session, got {other:?}"),
+    }
+    h.assert_members(0, &[]);
+    h.assert_members(1, &[]);
+    h.service
+        .subscribe("s", &name)
+        .await
+        .expect("fresh generation");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn percent_spelling_aliases_share_transaction_key() {
+    // Property: alternate namespace encodings cannot bypass pending subscribe rollback.
+    for k in 0..KEYS.len() {
+        let h = Harness::new().await;
+        h.state.pause.store(true, Ordering::SeqCst);
+        h.state.fail.store(true, Ordering::SeqCst);
+        let service = h.service.clone();
+        let first = tokio::spawn(async move { service.subscribe("first", &uri(k)).await });
+        h.state.wait_entered().await;
+        let alias = uri(k).replace("%3A", "%3a").replace("res", "%72es");
+        assert_ne!(alias, uri(k));
+        let mut follower = Box::pin(h.service.subscribe("second", &alias));
+        assert_pending(follower.as_mut()).await;
+        h.state.resume();
+        subscribe_rejected(bounded(first).await.expect("first task"));
+        bounded(follower).await.expect("alias retries");
+        h.assert_members(k, &["second"]);
+        h.state.assert_actions(k, &[(true, true), (true, false)]);
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_queued_operation_never_mutates() {
+    // Property: cancelling a key waiter releases its session read guard without admitting work.
+    let h = Harness::new().await;
+    h.state.pause.store(true, Ordering::SeqCst);
+    let service = h.service.clone();
+    let slow = tokio::spawn(async move { service.subscribe("owner", &uri(0)).await });
+    h.state.wait_entered().await;
+    let name = uri(0);
+    let mut queued = Box::pin(h.service.subscribe("queued", &name));
+    assert_pending(queued.as_mut()).await;
+    drop(queued);
+    bounded(h.service.drop_session("queued")).await;
+    h.state.resume();
+    bounded(slow).await.expect("task").expect("subscribe");
+    h.assert_members(0, &["owner"]);
+    h.state.assert_actions(0, &[(true, false)]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_keeps_later_key_membership_until_that_key_is_locked() {
+    // Property: closing one key does not expose other still-active keys as orphaned.
+    let h = Harness::new().await;
+    for k in 0..KEYS.len() {
+        h.service
+            .subscribe("closing", &uri(k))
+            .await
+            .expect("subscribe");
+        h.state.wait_entered().await;
+    }
+    h.state.pause.store(true, Ordering::SeqCst);
+    let service = h.service.clone();
+    let close = tokio::spawn(async move { service.drop_session("closing").await });
+    h.state.wait_entered().await;
+    h.assert_members(1, &["closing"]);
+    bounded(h.service.subscribe("remaining", &uri(1)))
+        .await
+        .expect("new template owner");
+    h.assert_members(1, &["closing", "remaining"]);
+    h.state.resume();
+    bounded(close).await.expect("close");
+    h.assert_members(0, &[]);
+    h.assert_members(1, &["remaining"]);
+    h.state.assert_active(1, true);
+    assert_eq!(h.state.actions.lock().expect("actions").len(), 3);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_queued_close_does_not_begin_teardown() {
+    // Property: cancellation before the lifecycle write guard admits no cleanup.
+    let h = Harness::new().await;
+    h.state.pause.store(true, Ordering::SeqCst);
+    let service = h.service.clone();
+    let request = tokio::spawn(async move { service.subscribe("s", &uri(0)).await });
+    h.state.wait_entered().await;
+    let mut close = Box::pin(h.service.drop_session("s"));
+    assert_pending(close.as_mut()).await;
+    drop(close);
+    h.state.resume();
+    bounded(request).await.expect("task").expect("subscribe");
+    h.assert_members(0, &["s"]);
+    h.state.assert_actions(0, &[(true, false)]);
+    bounded(h.service.drop_session("s")).await;
+    h.assert_members(0, &[]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelled_admitted_close_finishes_and_orders_new_same_key_owner() {
+    // Property: admitted close survives caller cancellation and protects teardown from a new owner.
+    for k in 0..KEYS.len() {
+        let h = Harness::new().await;
+        h.service
+            .subscribe("closing", &uri(k))
+            .await
+            .expect("subscribe");
+        h.state.wait_entered().await;
+        h.state.pause.store(true, Ordering::SeqCst);
+        let service = h.service.clone();
+        let close = tokio::spawn(async move { service.drop_session("closing").await });
+        h.state.wait_entered().await;
+        close.abort();
+        assert!(
+            close
+                .await
+                .expect_err("cancelled close caller")
+                .is_cancelled()
+        );
+        let name = uri(k);
+        let mut follower = Box::pin(h.service.subscribe("new", &name));
+        assert_pending(follower.as_mut()).await;
+        bounded(h.service.drop_session("unrelated")).await;
+        h.state.resume();
+        bounded(follower)
+            .await
+            .expect("new owner subscribes after teardown");
+        h.assert_members(k, &["new"]);
+        h.state.assert_active(k, true);
+        h.state
+            .assert_actions(k, &[(true, false), (false, false), (true, false)]);
+        h.shutdown().await;
     }
 }
 

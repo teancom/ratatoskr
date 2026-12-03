@@ -91,7 +91,8 @@ impl GatewayHandler {
 ///     well-formed; the failure is infrastructural.
 fn subscribe_error_to_rmcp(err: SubscribeError) -> ErrorData {
     match err {
-        SubscribeError::DecodeUri { .. }
+        SubscribeError::SessionClosed { .. }
+        | SubscribeError::DecodeUri { .. }
         | SubscribeError::UnknownUpstream { .. }
         | SubscribeError::UnsupportedTemplate { .. }
         | SubscribeError::MalformedTemplate { .. } => {
@@ -106,7 +107,9 @@ fn subscribe_error_to_rmcp(err: SubscribeError) -> ErrorData {
 /// `invalid_params`, upstream failures become `internal_error`.
 fn unsubscribe_error_to_rmcp(err: UnsubscribeError) -> ErrorData {
     match err {
-        UnsubscribeError::DecodeUri { .. } | UnsubscribeError::UnknownUpstream { .. } => {
+        UnsubscribeError::SessionClosed { .. }
+        | UnsubscribeError::DecodeUri { .. }
+        | UnsubscribeError::UnknownUpstream { .. } => {
             ErrorData::invalid_params(err.to_string(), None)
         }
         UnsubscribeError::UpstreamCall { .. } => ErrorData::internal_error(err.to_string(), None),

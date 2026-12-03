@@ -10,6 +10,21 @@
 //! this file tests domain behaviour.
 use super::*;
 
+#[test]
+fn lock_map_shares_live_locks_and_prunes_expired_entries() {
+    let locks = LockMap::<String, Mutex<()>>::new();
+    let first = locks.get("same".to_owned());
+    let second = locks.get("same".to_owned());
+    assert!(Arc::ptr_eq(&first, &second));
+    drop((first, second));
+    for i in 0..100 {
+        drop(locks.get(i.to_string()));
+    }
+    let live = locks.get("live".to_owned());
+    assert_eq!(locks.0.lock().expect("map lock").len(), 1);
+    assert_eq!(Arc::strong_count(&live), 1);
+}
+
 fn make_service() -> SubscriptionService {
     let registry = Arc::new(SubscriptionRegistry::new());
     let upstreams = Arc::new(UpstreamManager::new());
