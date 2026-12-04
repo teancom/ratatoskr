@@ -242,6 +242,29 @@ pub async fn spawn_fake_upstream_with_config<S>(
 where
     S: ServerHandler + Send + 'static,
 {
+    spawn_fake_upstream_with_timeout(
+        config,
+        server,
+        bus,
+        broker,
+        duplex_buf,
+        mcp_client::DEFAULT_CALL_TIMEOUT,
+    )
+    .await
+}
+
+/// Variant with an explicit RPC deadline for connected-but-unresponsive upstream tests.
+pub async fn spawn_fake_upstream_with_timeout<S>(
+    config: UpstreamConfig,
+    server: S,
+    bus: &Arc<UpstreamEventBus>,
+    broker: &SharedSamplingBroker,
+    duplex_buf: usize,
+    call_timeout: Duration,
+) -> (Arc<UpstreamHandle>, tokio::task::JoinHandle<()>)
+where
+    S: ServerHandler + Send + 'static,
+{
     let (gateway_side, upstream_side) = tokio::io::duplex(duplex_buf);
     let (gateway_read, gateway_write) = tokio::io::split(gateway_side);
     let (upstream_read, upstream_write) = tokio::io::split(upstream_side);
@@ -265,7 +288,11 @@ where
     let live = connect_with_transport(&config, bus, broker, gateway_read, gateway_write)
         .await
         .expect("in-memory upstream connect");
-    let handle = Arc::new(UpstreamHandle::new(config, live));
+    let handle = Arc::new(UpstreamHandle::new_with_call_timeout(
+        config,
+        live,
+        call_timeout,
+    ));
 
     (handle, task)
 }

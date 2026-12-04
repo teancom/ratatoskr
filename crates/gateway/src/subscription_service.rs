@@ -37,7 +37,53 @@
 //! the upstream has nothing registered, or a zombie subscription still
 //! streaming us updates after the last downstream session has gone.
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    future::Future,
+    hash::Hash,
+    sync::{Arc, Mutex as StdMutex, Weak},
+};
+
+use tokio::sync::{Mutex, RwLock};
+
+// The maps hold only weak references. Every lookup prunes expired entries;
+// waiters and admitted transactions retain strong references to their locks.
+struct LockMap<K, V>(StdMutex<HashMap<K, Weak<V>>>);
+
+impl<K: Eq + Hash, V: Default> LockMap<K, V> {
+    fn new() -> Self {
+        Self(StdMutex::new(HashMap::new()))
+    }
+
+    fn get(&self, key: K) -> Arc<V> {
+        let mut locks = self.0.lock().expect("subscription lock map poisoned");
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(V::default());
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[derive(Eq, PartialEq, Hash)]
+struct TransactionKey {
+    upstream: String,
+    uri: String,
+    template: bool,
+}
+
+impl TransactionKey {
+    fn new(upstream: String, uri: String) -> Self {
+        let template = looks_like_template(&uri);
+        Self {
+            upstream,
+            uri,
+            template,
+        }
+    }
+}
 
 use mcp_client::{
     UpstreamManager, resource_uri,
@@ -55,6 +101,8 @@ use crate::subscription_registry::{
 /// `invalid_params` or `internal_error`.
 #[derive(Debug, Error)]
 pub enum SubscribeError {
+    #[error("session is closed: {session_id}")]
+    SessionClosed { session_id: String },
     /// The namespaced URI decoded successfully but named an upstream
     /// no longer registered. Typically client error (the catalog is
     /// stale), so the handler maps this to `invalid_params`.
@@ -112,6 +160,8 @@ pub enum SubscribeError {
 /// the compile only matters for rollback (which is best-effort anyway).
 #[derive(Debug, Error)]
 pub enum UnsubscribeError {
+    #[error("session is closed: {session_id}")]
+    SessionClosed { session_id: String },
     #[error("unknown upstream server: {upstream}")]
     UnknownUpstream { upstream: String },
 
@@ -133,11 +183,23 @@ pub enum UnsubscribeError {
 /// Service that owns the ref-counted subscription state machine plus
 /// the upstream fan-out policy.
 ///
-/// Cheap to clone — both fields are `Arc`.
+/// Cheap to clone — registry, upstreams, and transaction guard are shared.
+///
+/// Transactions serialize registry mutation, upstream RPC, and rollback,
+/// including session teardown. A task owns each admitted transaction so
+/// dropping its caller cannot leave an optimistic mutation uncommitted.
+/// Operations acquire a session read guard before a canonical key mutex.
+/// Close acquires that session's write guard, then one key mutex at a time.
+/// No task holds multiple key locks or waits for a session while holding a key;
+/// unrelated keys, including within one session, can run concurrently.
 #[derive(Clone)]
 pub struct SubscriptionService {
     registry: Arc<SubscriptionRegistry>,
     upstreams: Arc<UpstreamManager>,
+    keys: Arc<LockMap<TransactionKey, Mutex<()>>>,
+    // Active transport sessions own their records even between operations.
+    // Close removes lookup access; retained readers still check the closed bit.
+    sessions: Arc<StdMutex<HashMap<String, Arc<RwLock<bool>>>>>,
 }
 
 impl SubscriptionService {
@@ -145,6 +207,62 @@ impl SubscriptionService {
         Self {
             registry,
             upstreams,
+            keys: Arc::new(LockMap::new()),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    /// Register a newly created transport session before exposing its ID.
+    /// Production IDs are fresh UUIDs from the session manager. Direct service
+    /// callers must register deliberately; requests and close never open sessions.
+    pub fn register_session(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().expect("session map poisoned");
+        assert!(
+            !sessions.contains_key(session_id),
+            "session already registered: {session_id}"
+        );
+        sessions.insert(session_id.to_owned(), Arc::new(RwLock::new(false)));
+    }
+
+    fn session(&self, session_id: &str) -> Option<Arc<RwLock<bool>>> {
+        self.sessions
+            .lock()
+            .expect("session map poisoned")
+            .get(session_id)
+            .cloned()
+    }
+
+    async fn read_session(
+        session: Arc<RwLock<bool>>,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = session.read_owned().await;
+        if *guard { None } else { Some(guard) }
+    }
+
+    async fn transaction<T, F, Fut>(
+        &self,
+        session_id: &str,
+        key: TransactionKey,
+        operation: F,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self) -> Fut + Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        // Cancellation while queued does not admit a mutation. Once admitted,
+        // the task owns the guard through RPC completion and any rollback.
+        let session = Self::read_session(self.session(session_id)?).await?;
+        let key = self.keys.get(key).lock_owned().await;
+        let service = self.clone();
+        let task = tokio::spawn(async move {
+            let (_session, _key) = (session, key);
+            operation(service).await
+        });
+        match task.await {
+            Ok(result) => Some(result),
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("subscription transaction task cancelled: {error}"),
         }
     }
 
@@ -158,6 +276,35 @@ impl SubscriptionService {
     /// `resources/subscribe`; subsequent subscribers just bump the ref
     /// count.
     pub async fn subscribe(
+        &self,
+        session_id: &str,
+        namespaced_uri: &str,
+    ) -> Result<(), SubscribeError> {
+        let (upstream, uri) =
+            resource_uri::decode(namespaced_uri).map_err(|source| SubscribeError::DecodeUri {
+                uri: namespaced_uri.to_owned(),
+                source,
+            })?;
+        let owned_session = session_id.to_owned();
+        let namespaced_uri = namespaced_uri.to_owned();
+        self.transaction(
+            session_id,
+            TransactionKey::new(upstream, uri),
+            move |service| async move {
+                service
+                    .subscribe_inner(&owned_session, &namespaced_uri)
+                    .await
+            },
+        )
+        .await
+        .unwrap_or_else(|| {
+            Err(SubscribeError::SessionClosed {
+                session_id: session_id.to_owned(),
+            })
+        })
+    }
+
+    async fn subscribe_inner(
         &self,
         session_id: &str,
         namespaced_uri: &str,
@@ -193,6 +340,35 @@ impl SubscriptionService {
         session_id: &str,
         namespaced_uri: &str,
     ) -> Result<(), UnsubscribeError> {
+        let (upstream, uri) =
+            resource_uri::decode(namespaced_uri).map_err(|source| UnsubscribeError::DecodeUri {
+                uri: namespaced_uri.to_owned(),
+                source,
+            })?;
+        let owned_session = session_id.to_owned();
+        let namespaced_uri = namespaced_uri.to_owned();
+        self.transaction(
+            session_id,
+            TransactionKey::new(upstream, uri),
+            move |service| async move {
+                service
+                    .unsubscribe_inner(&owned_session, &namespaced_uri)
+                    .await
+            },
+        )
+        .await
+        .unwrap_or_else(|| {
+            Err(UnsubscribeError::SessionClosed {
+                session_id: session_id.to_owned(),
+            })
+        })
+    }
+
+    async fn unsubscribe_inner(
+        &self,
+        session_id: &str,
+        namespaced_uri: &str,
+    ) -> Result<(), UnsubscribeError> {
         let (lua_name, upstream_uri) =
             resource_uri::decode(namespaced_uri).map_err(|source| UnsubscribeError::DecodeUri {
                 uri: namespaced_uri.to_string(),
@@ -221,11 +397,61 @@ impl SubscriptionService {
     /// entry point so "when rmcp closes a session, what also needs to
     /// go?" has one answer.
     pub async fn drop_session(&self, session_id: &str) {
-        let orphaned_concrete = self.registry.drop_session(session_id);
-        let orphaned_templates = self.registry.drop_session_templates(session_id);
-        self.teardown_concrete(session_id, orphaned_concrete).await;
-        self.teardown_templates(session_id, orphaned_templates)
-            .await;
+        // Removal admits close synchronously. Spawn before any await so caller
+        // cancellation cannot abandon draining or teardown after lookup is gone.
+        // Duplicate/unknown closes return immediately, not as a cleanup barrier;
+        // only the caller that removes the record waits for teardown completion.
+        let Some(session) = self
+            .sessions
+            .lock()
+            .expect("session map poisoned")
+            .remove(session_id)
+        else {
+            return;
+        };
+        let session_id = session_id.to_owned();
+        let service = self.clone();
+        let task = tokio::spawn(async move {
+            let mut guard = session.write_owned().await;
+            *guard = true;
+            service.drop_session_inner(&session_id).await;
+        });
+        match task.await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => panic!("subscription close task cancelled: {error}"),
+        }
+    }
+
+    async fn drop_session_inner(&self, session_id: &str) {
+        let (concrete, templates) = self.registry.session_keys(session_id);
+        for key in concrete {
+            let _key = self
+                .keys
+                .get(TransactionKey::new(key.upstream.clone(), key.uri.clone()))
+                .lock_owned()
+                .await;
+            if self.registry.remove_concrete(session_id, &key)
+                == UnsubscribeDelta::LastSubscriberGone
+            {
+                self.teardown_concrete(session_id, vec![key]).await;
+            }
+        }
+        for key in templates {
+            let _key = self
+                .keys
+                .get(TransactionKey::new(
+                    key.upstream.clone(),
+                    key.template.clone(),
+                ))
+                .lock_owned()
+                .await;
+            if self.registry.remove_template(session_id, &key)
+                == UnsubscribeDelta::LastSubscriberGone
+            {
+                self.teardown_templates(session_id, vec![key]).await;
+            }
+        }
     }
 
     // ---- internal helpers ----

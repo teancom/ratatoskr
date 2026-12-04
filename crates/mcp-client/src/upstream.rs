@@ -629,7 +629,9 @@ impl UpstreamHandle {
         &self,
         request: rmcp::model::SubscribeRequestParams,
     ) -> Result<(), rmcp::ServiceError> {
-        self.live.peer().subscribe(request).await.map(|_| ())
+        self.list_with_health("subscribe", self.live.peer().subscribe(request))
+            .await
+            .map(|_| ())
     }
 
     /// Unsubscribe from updates for `uri` on this upstream. Pass-through
@@ -640,7 +642,9 @@ impl UpstreamHandle {
         &self,
         request: rmcp::model::UnsubscribeRequestParams,
     ) -> Result<(), rmcp::ServiceError> {
-        self.live.peer().unsubscribe(request).await.map(|_| ())
+        self.list_with_health("unsubscribe", self.live.peer().unsubscribe(request))
+            .await
+            .map(|_| ())
     }
 
     /// The upstream's self-advertised `InitializeResult.instructions`

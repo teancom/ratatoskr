@@ -165,6 +165,28 @@ impl SubscriptionRegistry {
         Self::default()
     }
 
+    /// Snapshot ownership without removing it. The service coordinates the
+    /// session lifecycle and locks each key before removing its membership.
+    pub fn session_keys(
+        &self,
+        session_id: &str,
+    ) -> (Vec<UpstreamSubKey>, Vec<UpstreamTemplateKey>) {
+        let state = self.lock();
+        let concrete = state
+            .concrete
+            .iter()
+            .filter(|(_, sessions)| sessions.contains(session_id))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let templates = state
+            .templates
+            .iter()
+            .filter(|entry| entry.sessions.contains(session_id))
+            .map(|entry| entry.key.clone())
+            .collect();
+        (concrete, templates)
+    }
+
     /// Record that `session_id` has subscribed to `key`. Returns a
     /// `SubscribeDelta` telling the caller whether an upstream call is
     /// required, and whether this was idempotent.
