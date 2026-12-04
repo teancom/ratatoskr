@@ -10,15 +10,10 @@
 // String)>` — but leaving the growth unbounded is a latent landmine
 // we'd rather not have.
 //
-// Coverage note: rmcp's LocalSessionManager only calls `close_session`
-// on an explicit HTTP DELETE with `Mcp-Session-Id`. A session that
-// expires via keep-alive timeout does NOT call close_session; the
-// worker just stops and the entry in the session map becomes stale.
-// We end up with the same orphan condition rmcp has on its own
-// `sessions` map (worker handle, channels, etc.) — every inspection
-// entry we leak is dwarfed by the rmcp-internal session record it
-// shadows. If session GC ever matters, fix it in rmcp; mirroring the
-// limitation here costs us a fraction of what rmcp itself loses.
+// Lifecycle: rmcp's StreamableHttpService calls the configured manager's
+// `close_session` for explicit HTTP DELETE and when the service terminates,
+// including keep-alive expiry. Those paths can race; subscription teardown
+// admits only the first close and subsequent closes are idempotent.
 
 use futures::Stream;
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
@@ -60,7 +55,9 @@ impl SessionManager for InspectingSessionManager {
     type Transport = <LocalSessionManager as SessionManager>::Transport;
 
     async fn create_session(&self) -> Result<(SessionId, Self::Transport), Self::Error> {
-        self.inner.create_session().await
+        let (id, transport) = self.inner.create_session().await?;
+        self.ctx.subscription_service.register_session(id.as_ref());
+        Ok((id, transport))
     }
 
     async fn initialize_session(
@@ -76,11 +73,8 @@ impl SessionManager for InspectingSessionManager {
     }
 
     async fn close_session(&self, id: &SessionId) -> Result<(), Self::Error> {
-        // Forget our session-scoped caches first, then delegate. With
-        // today's `LocalSessionManager` the ordering is academic (see
-        // the module-level note on error behavior), but preserving
-        // store-first ordering is cheap discipline against a future
-        // inner that leaves the session reachable on its own error.
+        // Forget our session-scoped caches first, then delegate, so
+        // cleanup does not depend on the inner manager accepting close.
         //
         // We clear every session-scoped cache in this one place so
         // the "when rmcp closes a session, what also needs to go?"

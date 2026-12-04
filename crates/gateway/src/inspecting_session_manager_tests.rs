@@ -124,11 +124,11 @@ async fn close_session_does_not_affect_other_sessions() {
 async fn close_session_drops_subscription_entries_for_that_session() {
     // Property: when a session's rmcp record is torn down, the
     // subscription registry must forget every concrete sub it
-    // owned. Otherwise the next time that session ID is reused
-    // (rmcp reallocates session IDs over process lifetime) a
-    // subscribe call would return AlreadySubscribed and never
-    // issue the upstream call the new session needs.
+    // owned so fan-out and upstream reference counts retain no closed owner.
     let (mgr, _store, _result_store, subs) = make_manager();
+    mgr.ctx
+        .subscription_service
+        .register_session("closing-session");
     let key = UpstreamSubKey::new("rootly", "incident://42");
     subs.add_concrete("closing-session", key.clone());
 
@@ -150,6 +150,9 @@ async fn close_session_drops_template_subscription_entries_for_that_session() {
     // swapped the order of the two teardown calls, this test would catch
     // it — no test in this file previously exercised the template path.
     let (mgr, _store, _result_store, subs) = make_manager();
+    mgr.ctx
+        .subscription_service
+        .register_session("closing-session");
     let key = UpstreamTemplateKey::new("rootly", "incident://{id}");
     let compiled =
         CompiledTemplate::compile("incident://{id}").expect("test template must compile");
@@ -178,6 +181,8 @@ async fn close_session_leaves_other_sessions_subscriptions_alone() {
     // must survive and the upstream entry must remain live for it.
     let (mgr, _store, _result_store, subs) = make_manager();
     let key = UpstreamSubKey::new("rootly", "incident://42");
+    mgr.ctx.subscription_service.register_session("leaving");
+    mgr.ctx.subscription_service.register_session("staying");
     subs.add_concrete("leaving", key.clone());
     subs.add_concrete("staying", key.clone());
 
@@ -201,6 +206,38 @@ async fn close_session_without_subscriptions_is_safe_noop() {
     let _ = mgr.close_session(&"quiet".into()).await;
 
     assert!(!store.is_inspected("quiet", &InspectedTool::new("gitlab", "list_pipeline_jobs")));
+}
+
+#[tokio::test]
+async fn handler_resuming_after_manager_close_cannot_open_subscription_state() {
+    // Property: a dispatched handler paused before lookup cannot resurrect a closed session.
+    let (mgr, _store, _results, subs) = make_manager();
+    let (id, _transport) = mgr.create_session().await.expect("create session");
+    let service = mgr.ctx.subscription_service.clone();
+    let session_id = id.to_string();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let handler = tokio::spawn(async move {
+        entered_tx.send(()).expect("handler entered");
+        resume_rx.await.expect("resume handler");
+        service
+            .subscribe(&session_id, "mcp-proxy://ghost/res%3A%2F%2Fa")
+            .await
+    });
+    entered_rx.await.expect("handler paused before lookup");
+    mgr.close_session(&id).await.expect("close session");
+    resume_tx.send(()).expect("release handler");
+    match handler
+        .await
+        .expect("handler task")
+        .expect_err("closed session")
+    {
+        crate::subscription_service::SubscribeError::SessionClosed { session_id } => {
+            assert_eq!(session_id, id.as_ref());
+        }
+        other => panic!("expected closed session, got {other:?}"),
+    }
+    assert!(subs.session_keys(id.as_ref()).0.is_empty());
 }
 
 #[tokio::test]

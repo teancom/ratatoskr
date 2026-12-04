@@ -170,8 +170,26 @@ impl Harness {
         .await;
         manager.register(other).await;
         let registry = Arc::new(SubscriptionRegistry::new());
+        let service = SubscriptionService::new(registry.clone(), manager);
+        // Direct service fixtures explicitly open their known transport-session IDs.
+        for id in [
+            "s",
+            "fresh",
+            "same",
+            "other",
+            "closing",
+            "unrelated",
+            "first",
+            "second",
+            "owner",
+            "queued",
+            "remaining",
+            "new",
+        ] {
+            service.register_session(id);
+        }
         Self {
-            service: SubscriptionService::new(registry.clone(), manager),
+            service,
             registry,
             state,
             task,
@@ -260,6 +278,37 @@ fn assert_rpc_timeout(source: rmcp::ServiceError) {
 }
 
 #[tokio::test]
+async fn unknown_session_operations_and_duplicate_close_make_no_upstream_calls() {
+    // Property: raw IDs never open sessions, even after repeated close requests.
+    let h = Harness::new().await;
+    for _ in 0..2 {
+        bounded(h.service.drop_session("unknown")).await;
+        match h
+            .service
+            .subscribe("unknown", &uri(0))
+            .await
+            .expect_err("unknown session")
+        {
+            SubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "unknown"),
+            other => panic!("expected closed session, got {other:?}"),
+        }
+        match h
+            .service
+            .unsubscribe("unknown", &uri(1))
+            .await
+            .expect_err("unknown session")
+        {
+            UnsubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "unknown"),
+            other => panic!("expected closed session, got {other:?}"),
+        }
+    }
+    assert!(h.state.actions.lock().expect("actions").is_empty());
+    h.assert_members(0, &[]);
+    h.assert_members(1, &[]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn subscribe_timeout_releases_transaction_for_retry_and_session_cleanup() {
     // Property: an unanswered connected RPC rolls back local ownership and releases both guards.
     for k in 0..KEYS.len() {
@@ -283,6 +332,7 @@ async fn subscribe_timeout_releases_transaction_for_retry_and_session_cleanup() 
         bounded(h.service.drop_session("s")).await;
         // Local rollback cannot establish whether a remote server accepted the timed-out RPC.
         h.state.resume();
+        h.service.register_session("s");
         bounded(h.service.subscribe("s", &uri(k)))
             .await
             .expect("retry");
@@ -412,8 +462,8 @@ async fn close_waits_for_own_first_subscribe_but_not_unrelated_close() {
 }
 
 #[tokio::test]
-async fn readers_queued_behind_close_are_rejected_without_retaining_tombstones() {
-    // Property: queued calls cannot resurrect a closed generation; expired IDs remain reusable.
+async fn late_operations_during_close_are_rejected_without_retaining_tombstones() {
+    // Property: late calls reject closed IDs; only explicit registration opens another session.
     let h = Harness::new().await;
     h.service.subscribe("s", &uri(0)).await.expect("subscribe");
     h.state.wait_entered().await;
@@ -422,12 +472,8 @@ async fn readers_queued_behind_close_are_rejected_without_retaining_tombstones()
     let close = tokio::spawn(async move { service.drop_session("s").await });
     h.state.wait_entered().await;
     let name = uri(1);
-    let mut queued = Box::pin(h.service.subscribe("s", &name));
-    assert_pending(queued.as_mut()).await;
-    let mut queued_remove = Box::pin(h.service.unsubscribe("s", &name));
-    assert_pending(queued_remove.as_mut()).await;
-    h.state.resume();
-    bounded(close).await.expect("close task");
+    let queued = Box::pin(h.service.subscribe("s", &name));
+    let queued_remove = Box::pin(h.service.unsubscribe("s", &name));
     match bounded(queued).await.expect_err("closed generation") {
         SubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "s"),
         other => panic!("expected closed session, got {other:?}"),
@@ -436,8 +482,11 @@ async fn readers_queued_behind_close_are_rejected_without_retaining_tombstones()
         UnsubscribeError::SessionClosed { session_id } => assert_eq!(session_id, "s"),
         other => panic!("expected closed session, got {other:?}"),
     }
+    h.state.resume();
+    bounded(close).await.expect("close task");
     h.assert_members(0, &[]);
     h.assert_members(1, &[]);
+    h.service.register_session("s");
     h.service
         .subscribe("s", &name)
         .await
@@ -518,8 +567,8 @@ async fn close_keeps_later_key_membership_until_that_key_is_locked() {
 }
 
 #[tokio::test]
-async fn cancelled_queued_close_does_not_begin_teardown() {
-    // Property: cancellation before the lifecycle write guard admits no cleanup.
+async fn cancelled_close_waiting_for_subscribe_still_finishes_teardown() {
+    // Property: removal admits cleanup before waiting, and cancellation cannot abandon it.
     let h = Harness::new().await;
     h.state.pause.store(true, Ordering::SeqCst);
     let service = h.service.clone();
@@ -528,12 +577,13 @@ async fn cancelled_queued_close_does_not_begin_teardown() {
     let mut close = Box::pin(h.service.drop_session("s"));
     assert_pending(close.as_mut()).await;
     drop(close);
+    // A duplicate is an immediate no-op, not a wait for the admitted close.
+    bounded(h.service.drop_session("s")).await;
     h.state.resume();
     bounded(request).await.expect("task").expect("subscribe");
-    h.assert_members(0, &["s"]);
-    h.state.assert_actions(0, &[(true, false)]);
-    bounded(h.service.drop_session("s")).await;
+    h.state.wait_entered().await;
     h.assert_members(0, &[]);
+    h.state.assert_actions(0, &[(true, false), (false, false)]);
     h.shutdown().await;
 }
 

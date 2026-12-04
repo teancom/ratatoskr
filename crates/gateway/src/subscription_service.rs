@@ -197,10 +197,9 @@ pub struct SubscriptionService {
     registry: Arc<SubscriptionRegistry>,
     upstreams: Arc<UpstreamManager>,
     keys: Arc<LockMap<TransactionKey, Mutex<()>>>,
-    // `true` closes this generation. Readers queued behind close reject it.
-    // Once all guards/waiters expire, the weak entry expires too, allowing ID
-    // reuse without permanent tombstones. Transport admission owns ID validity.
-    sessions: Arc<LockMap<String, RwLock<bool>>>,
+    // Active transport sessions own their records even between operations.
+    // Close removes lookup access; retained readers still check the closed bit.
+    sessions: Arc<StdMutex<HashMap<String, Arc<RwLock<bool>>>>>,
 }
 
 impl SubscriptionService {
@@ -209,8 +208,35 @@ impl SubscriptionService {
             registry,
             upstreams,
             keys: Arc::new(LockMap::new()),
-            sessions: Arc::new(LockMap::new()),
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Register a newly created transport session before exposing its ID.
+    /// Production IDs are fresh UUIDs from the session manager. Direct service
+    /// callers must register deliberately; requests and close never open sessions.
+    pub fn register_session(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().expect("session map poisoned");
+        assert!(
+            !sessions.contains_key(session_id),
+            "session already registered: {session_id}"
+        );
+        sessions.insert(session_id.to_owned(), Arc::new(RwLock::new(false)));
+    }
+
+    fn session(&self, session_id: &str) -> Option<Arc<RwLock<bool>>> {
+        self.sessions
+            .lock()
+            .expect("session map poisoned")
+            .get(session_id)
+            .cloned()
+    }
+
+    async fn read_session(
+        session: Arc<RwLock<bool>>,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = session.read_owned().await;
+        if *guard { None } else { Some(guard) }
     }
 
     async fn transaction<T, F, Fut>(
@@ -226,10 +252,7 @@ impl SubscriptionService {
     {
         // Cancellation while queued does not admit a mutation. Once admitted,
         // the task owns the guard through RPC completion and any rollback.
-        let session = self.sessions.get(session_id.to_owned()).read_owned().await;
-        if *session {
-            return None;
-        }
+        let session = Self::read_session(self.session(session_id)?).await?;
         let key = self.keys.get(key).lock_owned().await;
         let service = self.clone();
         let task = tokio::spawn(async move {
@@ -374,11 +397,22 @@ impl SubscriptionService {
     /// entry point so "when rmcp closes a session, what also needs to
     /// go?" has one answer.
     pub async fn drop_session(&self, session_id: &str) {
-        let guard = self.sessions.get(session_id.to_owned()).write_owned().await;
+        // Removal admits close synchronously. Spawn before any await so caller
+        // cancellation cannot abandon draining or teardown after lookup is gone.
+        // Duplicate/unknown closes return immediately, not as a cleanup barrier;
+        // only the caller that removes the record waits for teardown completion.
+        let Some(session) = self
+            .sessions
+            .lock()
+            .expect("session map poisoned")
+            .remove(session_id)
+        else {
+            return;
+        };
         let session_id = session_id.to_owned();
         let service = self.clone();
         let task = tokio::spawn(async move {
-            let mut guard = guard;
+            let mut guard = session.write_owned().await;
             *guard = true;
             service.drop_session_inner(&session_id).await;
         });
